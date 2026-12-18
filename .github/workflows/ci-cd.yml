@@ -1,0 +1,127 @@
+# ============================================================
+# Pipeline CI/CD para AgendaTurnos
+# Se ejecuta en: push a main, pull requests y ejecución manual
+# ============================================================
+name: CI/CD AgendaTurnos
+
+# --- DISPARADORES -------------------------------------------------
+on:
+  push:
+    branches: [main]          # Se activa al mezclar cambios en main
+  pull_request:
+    branches: [main]          # Se activa al abrir/actualizar un PR
+  workflow_dispatch:          # Permite ejecución manual desde GitHub
+
+# --- PERMISOS MÍNIMOS ---------------------------------------------
+permissions:
+  contents: read              # Solo lectura del repositorio
+
+# --- CONCURRENCIA -------------------------------------------------
+# Evita dos despliegues simultáneos sobre la misma rama
+concurrency:
+  group: agendaturnos-${{ github.ref }}
+  cancel-in-progress: true
+
+# ============================================================
+# JOB 1: INTEGRACIÓN (build + test)
+# Se ejecuta SIEMPRE (tanto en PR como en push a main)
+# ============================================================
+jobs:
+  integracion:
+    name: Integración - Build y Test
+    runs-on: ubuntu-latest
+
+    steps:
+      # --- Paso 1: obtener el código -----------------------------
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      # --- Paso 2: validar que existan los archivos obligatorios -
+      # Si falta index.html o verificacion.html, el job FALLA
+      - name: Validar contenido obligatorio
+        run: |
+          echo "Verificando archivos del portal AgendaTurnos..."
+          test -f src/index.html         || { echo "Falta src/index.html";         exit 1; }
+          test -f src/verificacion.html  || { echo "Falta src/verificacion.html";  exit 1; }
+          test -f src/especialidades.html || { echo "Falta src/especialidades.html"; exit 1; }
+          test -f src/horarios.html       || { echo "Falta src/horarios.html";       exit 1; }
+          test -f src/solicitar-hora.html || { echo "Falta src/solicitar-hora.html"; exit 1; }
+          echo "Todos los archivos obligatorios están presentes."
+
+      # --- Paso 3: validar sintaxis de compose.yaml --------------
+      - name: Validar configuración Docker Compose
+        run: docker compose config
+
+      # --- Paso 4: construir la imagen Docker --------------------
+      - name: Build de la imagen Docker
+        run: |
+          docker build \
+            --tag agendaturnos:${{ github.sha }} \
+            --tag agendaturnos:latest .
+
+  # ============================================================
+  # JOB 2: DESPLIEGUE CONTROLADO
+  # SOLO se ejecuta si integracion fue exitoso
+  # SOLO se ejecuta en push a main o ejecución manual
+  # ============================================================
+  despliegue:
+    name: Despliegue y verificación
+    needs: integracion                    # <-- DEPENDENCIA CLAVE
+    # Condición: solo avanza si es push a main o workflow_dispatch
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: development
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      # --- Levantar el servicio con Docker Compose ---------------
+      - name: Levantar servicio en entorno simulado
+        run: docker compose up -d --build
+
+      # --- Esperar a que el healthcheck responda -----------------
+      - name: Esperar respuesta operativa (verificacion.html)
+        run: |
+          for intento in {1..12}; do
+            if curl --fail --silent http://localhost:8080/verificacion.html > /dev/null; then
+              echo "Servicio disponible en intento $intento"
+              exit 0
+            fi
+            echo "Intento $intento: servicio aún no disponible, esperando 5s..."
+            sleep 5
+          done
+          echo "El servicio no respondió en verificacion.html"
+          docker compose logs
+          exit 1
+
+      # --- Verificación explícita del contenido ------------------
+      - name: Verificar contenido de verificacion.html
+        run: |
+          RESPUESTA=$(curl --silent http://localhost:8080/verificacion.html)
+          echo "$RESPUESTA"
+          echo "$RESPUESTA" | grep -q "AgendaTurnos" || exit 1
+          echo "$RESPUESTA" | grep -q "OK" || exit 1
+
+      # --- Capturar estado y logs (siempre, incluso si falla) ----
+      - name: Capturar estado y logs
+        if: always()
+        run: |
+          docker compose ps > compose-ps.txt
+          docker compose logs --no-color > logs.txt
+
+      # --- Publicar evidencias como artefacto --------------------
+      - name: Publicar artefactos
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencias-agendaturnos-${{ github.run_number }}
+          path: |
+            compose-ps.txt
+            logs.txt
+          retention-days: 14
+
+      # --- Limpieza del entorno simulado -------------------------
+      - name: Limpiar entorno
+        if: always()
+        run: docker compose down --volumes
